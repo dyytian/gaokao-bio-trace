@@ -48,11 +48,19 @@ HEADERS = [
     "DOI来源", "关联度", "关联度记法", "确证", "备注",
 ]
 
-# 输出字段中禁止出现的内容（本地路径、身份信息、内部通道）
+# 输出字段中禁止出现的内容（本地路径、内网地址、内部工具字段）
 BLACKLIST = [
     "file:///", "C:\\Users", "C:/Users", ".workbuddy",
     "spaceId", "folderId", "192.168.",
 ]
+
+# 个人词表（用户名、昵称、地名等）不入库：放在同目录 blacklist_local.txt，一行一个，已在 .gitignore 中忽略
+_LOCAL_BLACKLIST = OUT / "blacklist_local.txt"
+if _LOCAL_BLACKLIST.exists():
+    BLACKLIST += [
+        w.strip() for w in _LOCAL_BLACKLIST.read_text(encoding="utf-8").splitlines()
+        if w.strip() and not w.startswith("#")
+    ]
 
 DOI_RE = re.compile(r"10\.\d{4,9}/[A-Za-z0-9._()\-/:;\[\]]+")
 MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")

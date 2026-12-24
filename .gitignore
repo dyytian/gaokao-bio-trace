@@ -19,3 +19,6 @@ issues_raw.json
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 本地个人词表（不入库）
+blacklist_local.txt

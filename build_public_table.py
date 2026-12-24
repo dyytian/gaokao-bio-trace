@@ -6,15 +6,17 @@
 设计原则：
 1. 零外部依赖（xlsx 由标准库 zipfile + XML 直接构造，避免写入本机用户名元数据）。
 2. 只使用相对路径，脚本本身可随交付文件夹一同公开。
-3. 不生成 DOI。DOI 仅来自：原表记载 / 项目内交叉检索 /（可选）CrossRef 标题核验。
+3. 不生成 DOI。DOI 仅来自：原表记载 /（可选）CrossRef 标题核验。
    查不到一律留空并标注「待核」，来源分级写入「DOI来源」列。
+   （2026-12-24 起移除「项目内交叉检索」：按标题前缀在邻近行找 DOI 的启发式
+   会把同页其他论文的 DOI 误配给待核条目，第三版已逐条经 CrossRef 反查证伪。）
 4. 输出前做敏感信息黑名单校验，命中即中止。
 5. 对外公开范围固定为 2025–2026。早年只有零星定向回溯案例、没有完整题库分母，
    不纳入公开表，避免被误读为「逐年增长」。若日后补齐原卷并决定扩范围，
    须同时修改 PUBLIC_YEARS 与 write_readme() 里的范围说明。
 
 用法：
-    python build_public_table.py            # 离线：仅项目内交叉补全
+    python build_public_table.py            # 离线：仅用原表记载的 DOI
     python build_public_table.py --online   # 追加 CrossRef 标题核验（单次探测，失败即跳过）
 """
 
@@ -32,8 +34,8 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parent
 ROOT = OUT.parent
-VERSION = "第二版"
-BUILD_DATE = "2026-11-23"
+VERSION = "第三版"
+BUILD_DATE = "2026-12-24"
 BASENAME = "高考生物真题×顶刊论文对照表-" + VERSION
 
 # 对外公开范围：刻意只保留近两年。2022–2024 只有零星案例、无完整题库分母，
@@ -148,7 +150,7 @@ def sort_key(rec):
 
 def collect_records():
     records = []
-    for readme in sorted(ROOT.glob("*论文溯源/README_溯源总表.md")):
+    for readme in sorted(ROOT.glob("分卷溯源库/*/*论文溯源/README_溯源总表.md")):
         lines = readme.read_text(encoding="utf-8", errors="ignore").splitlines()
         header_at = -1
         cols = []
@@ -174,6 +176,7 @@ def collect_records():
         year, vol, kind = parse_volume(readme.parent.name)
         j = header_at + 2
         count = 0
+        prev_title = prev_journal = prev_doi = ""
         while j < len(lines) and lines[j].strip().startswith("|"):
             c = split_row(lines[j])
             j += 1
@@ -193,9 +196,20 @@ def collect_records():
             if re.match(r"^待核", title):
                 continue
 
+            # 同卷「同上」行继承上一行（如 2026 天津 Q11/Q12、2026 江苏 Q15）
+            journal = clean(get("journal"))
+            doi_raw = get("doi")
+            if title.startswith("同上"):
+                title = prev_title
+            if journal.startswith("同上"):
+                journal = prev_journal
+            if clean(doi_raw).startswith("同上"):
+                doi_raw = prev_doi
+            prev_title, prev_journal, prev_doi = title, journal, doi_raw
+
             star_raw = get("star")
             star_txt, stars, notation, note = parse_confidence(star_raw)
-            doi = extract_doi(get("doi"))
+            doi = extract_doi(doi_raw)
             if stars is not None:
                 confirmed = "是" if stars >= 3 else "否"
             elif star_txt == "待核":
@@ -206,7 +220,7 @@ def collect_records():
             records.append({
                 "年份": year, "卷别": vol, "卷型": kind, "题号": q,
                 "考查情境（概括）": scene, "溯源论文标题": title,
-                "期刊/年份": clean(get("journal")),
+                "期刊/年份": journal,
                 "DOI": doi,
                 "DOI来源": "原表记载" if doi else "",
                 "关联度": star_txt,
@@ -220,58 +234,6 @@ def collect_records():
         print(f"  {count:3d} 行  {readme.parent.name}")
     records.sort(key=sort_key)
     return records
-
-
-def build_doi_index():
-    """扫描项目内 md，建立 (上下文文本 -> DOI) 索引，用于交叉补全。"""
-    index = []
-    seen = set()
-    for p in sorted(ROOT.rglob("*.md")):
-        s = str(p)
-        if ".workbuddy" in s or OUT.name in s:
-            continue
-        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        for i, line in enumerate(lines):
-            for d in set(DOI_RE.findall(line)):
-                d = d.rstrip(".,;:）)]】》")
-                if len(d) < 8:
-                    continue
-                ctx = " ".join(lines[max(0, i - 2): i + 3])
-                key = (d, norm(ctx)[:600])
-                if key in seen:
-                    continue
-                seen.add(key)
-                index.append((d, ctx, norm(ctx)))
-    return index
-
-
-def fill_doi_internal(records, index):
-    filled = 0
-    for r in records:
-        if r["DOI"]:
-            continue
-        # 只给已确证（星级≥★★★）的记录交叉补 DOI；
-        # 否则待核/低星条目可能因同页共现被误配（如 Q18→Q9 的 DOI）。
-        if r.get("确证") == "否":
-            continue
-        title = r["溯源论文标题"]
-        nt = norm(title)
-        cands = set()
-        if len(nt) >= 20:
-            probe = nt[:30]
-            for d, raw, nctx in index:
-                if probe in nctx:
-                    cands.add(d)
-        else:
-            probe = title[:12]
-            for d, raw, nctx in index:
-                if probe and probe in raw:
-                    cands.add(d)
-        if len(cands) == 1:
-            r["DOI"] = cands.pop()
-            r["DOI来源"] = "项目内交叉检索"
-            filled += 1
-    return filled
 
 
 def crossref_probe():
@@ -538,6 +500,13 @@ def write_readme(path, records, online_used):
 
 请勿用本表推导「一年比一年多」「覆盖率逐年上升」等跨年趋势结论。
 
+## 论文解读（2025–2026 陕晋宁青 / 陕晋青宁卷）
+
+`论文解读/` 收录 16 篇纯论文解读（2025 卷 7 篇 + 2026 卷 9 篇）：书目信息、摘要中文翻译、关键结果、教学要点。
+**不含**试题原文、题干、选项、标准答案、解析、题目图片、论文全文 PDF 与本地路径。文件名的 Q 编号仅用于与对照表交叉定位。
+其中 14 篇文末附有机制示意图（AI 生成、非论文原图，共 22 张，存于 `论文解读/机制示意图/`）。
+详见 `论文解读/README.md`。星级与确证判定仍以本对照表为准。
+
 ## 数据概况
 
 | 指标 | 数值 |
@@ -546,7 +515,7 @@ def write_readme(path, records, online_used):
 | 「确证」（星级 ≥ ★★★） | {confirmed} |
 | 「未分级」（原表用文字等级，未折算星级） | {ungraded} |
 | 「否」（低于三星或明确标待核） | {rejected} |
-| 含 DOI 的记录 | {with_doi}（{with_doi * 100 // total if total else 0}%） |
+| 含 DOI 的记录 | {with_doi}（{round(with_doi * 100 / total) if total else 0}%） |
 | 覆盖年份 | {"、".join(years)} |
 | 覆盖卷别 | {vols} |
 | 仅计高考真题/选考卷的确证记录 | {real} |
@@ -583,7 +552,6 @@ def write_readme(path, records, online_used):
 {src_txt}
 
 - **原表记载**：各卷溯源总表速查表中已写明的 DOI，可信度最高。
-- **项目内交叉检索**：原表 DOI 列为空，但同一论文标题在项目其他文档中与某 DOI 共现，且候选唯一。
 - **CrossRef 标题核验**：按论文标题查询 CrossRef，仅当标题规范化相似度 ≥ 0.88 时采纳。{"（本次已启用）" if online_used else "（本次未启用）"}
 - **待核**：尚无可靠来源，DOI 留空。请自行按论文标题检索，勿据空值推测。
 
@@ -612,30 +580,33 @@ def write_readme(path, records, online_used):
 
 ## 数据缺口：目前还缺哪些试卷
 
-本表是**逐题溯源记录**，不等于已覆盖全部试卷。以下缺口均指 2025–2026 公开范围；截至 2026-11-11 情况如下，欢迎提供可公开访问的权威来源线索；**不接收试题原文、答案、解析、题目图片或论文全文**。
+本表是**逐题溯源记录**，不等于已覆盖全部试卷。以下缺口均指 2025–2026 公开范围；截至 2026-12-24 情况如下，欢迎提供可公开访问的权威来源线索；**不接收试题原文、答案、解析、题目图片或论文全文**。
 
-### 1. 整卷未到手（2026 年 5 个卷别）
+### 1. 整卷未到手（2026 年 3 个卷别）
 
-北京、天津、上海、福建、海南。
+上海、福建、海南。
 
-2026 年生物按 25 个卷别计（浙江一年两考计 2 卷），目前到手 20 个；上述 5 卷尚未获得可靠来源，因此表中没有它们的记录。相关公开题库暂未收录，会定期复查。
+2026 年生物按 25 个卷别计（浙江一年两考计 2 卷），目前到手 22 个；上述 3 卷尚未获得可靠来源，因此表中没有它们的记录。相关公开题库暂未收录，会定期复查。
 
-### 2. 只有部分题目（2026 年 7 个卷别）
+### 2. 已到手但尚未全卷溯源 / 部分收录（2026 年）
 
-浙江 1 月选考、浙江 6 月选考、甘肃、新课标、重庆、广西、江苏。
+- **已到手未全卷溯源（7 个卷别）**：云南、四川、安徽、山东、河北、河南、湖南。
+- **单题溯源（2 个卷别）**：江西（仅第 7 题）、贵州（仅第 10 题）。
+- **首轮部分收录（2 个卷别）**：广西（2 题）、江苏（5 题；本地卷面为 9 页残卷，缺 10 题）。
+- **已完成首轮筛查**：北京（21 题完结，确证 4 题）、天津（首轮筛查 9 道科研情境题，确证 7 题）。
 
-来源站点仅部分收录，每卷 6–13 题不等，**不是完整原卷**；且题号按收录顺序编号，**不等于原卷真实题号**。这些记录只能作为线索，不能当完整卷面引用。
+上述卷别的记录只覆盖已筛查的题目，**不代表该卷其余题目没有溯源**；未筛查题号不列入本表。
 
 ### 3. 已入库卷的内部题号缺口
 
 | 卷别 | 缺失题号 |
 |---|---|
-| 2025 年新课标卷 | 12–21 |
-| 2025 年重庆卷 | 1–15 |
+| 2025 年重庆卷 | 1–15（仅非选择题入库） |
 
 ### 4. 其他限制
 
 - 上述「部分收录」的卷别多只有题干，暂无答案与解析。
+- 2025、2026 新课标卷（新疆·西藏老高考）已于 2026-12-24 移出本表范围，不在公开表内。
 - 表中 {len(todo_rows)} 条记录尚未锁定唯一 DOI，标为「待核」（见附录 B）；{ungraded} 条关联度为「未分级」（原始记录用文字等级，未折算星级）。
 
 > 如果你手上有上述卷别的**官方或权威公开来源链接**，欢迎开 Issue 只提供链接与卷别说明。请勿在 Issue 中粘贴试题原文、答案、解析、题目图片或论文全文 PDF。
@@ -666,6 +637,7 @@ def write_readme(path, records, online_used):
 | `{BASENAME}.xlsx` | Excel 版，首行冻结、自动筛选 |
 | `{BASENAME}.csv` | UTF-8 BOM，与 xlsx 数据完全一致 |
 | `build_public_table.py` | 生成脚本（零依赖、相对路径、可核查数据来源） |
+| `论文解读/` | 部分论文的解读与机制示意图（AI 生成，非论文原图），见该目录 `README.md` |
 | `LICENSE.txt` | 许可声明 |
 | `数据说明.md` | 本文件 |
 """
@@ -683,18 +655,12 @@ def main():
     records = [r for r in records if r["年份"] in PUBLIC_YEARS]
     print(f"  排除 {before - len(records)} 条范围外记录；保留 {len(records)} 条")
 
-    print("=== 2. 建立项目内 DOI 索引并交叉补全 ===")
-    index = build_doi_index()
-    print("  索引条目:", len(index))
-    n = fill_doi_internal(records, index)
-    print("  交叉补全:", n)
-
     if online:
-        print("=== 3. CrossRef 标题核验 ===")
+        print("=== 2. CrossRef 标题核验 ===")
         n = fill_doi_online(records)
         print("  联网补全:", n)
 
-    print("=== 4. 敏感信息校验 ===")
+    print("=== 3. 敏感信息校验 ===")
     problems = validate(records)
     if problems:
         for p in problems[:20]:
@@ -720,14 +686,14 @@ def main():
         encoding="utf-8",
     )
 
-    print("=== 5. 输出 ===")
+    print("=== 4. 输出 ===")
     for p in (xlsx, csvp, readme, OUT / "README.md"):
         print(f"  {p.name}  {p.stat().st_size:,} bytes")
     print("  确证(星级≥3):", sum(1 for r in records if r["确证"] == "是"))
     print("  未分级(文字等级):", sum(1 for r in records if r["确证"] == "未分级"))
     print("  否      :", sum(1 for r in records if r["确证"] == "否"))
     print("  含 DOI  :", sum(1 for r in records if r["DOI"]))
-    for k in ("原表记载", "项目内交叉检索", "CrossRef 标题核验"):
+    for k in ("原表记载", "CrossRef 标题核验"):
         print(f"    {k}:", sum(1 for r in records if r["DOI来源"] == k))
     print("  待核    :", sum(1 for r in records if not r["DOI"]))
 

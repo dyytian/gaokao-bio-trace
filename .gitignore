@@ -15,3 +15,7 @@
 _旧版本/
 issues_raw.json
 待审清单.md
+
+# Python 缓存
+__pycache__/
+*.pyc
